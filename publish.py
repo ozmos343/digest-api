@@ -29,6 +29,8 @@ import json
 import os
 import sqlite3
 import sys
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -89,16 +91,31 @@ def token():
         return f.read().strip()
 
 
-def publish(base, tok, edition):
-    """POST one edition to ingest; returns the api's json reply."""
-    req = urllib.request.Request(
-        f"{base}/editions",
-        data=json.dumps(edition).encode(),
-        headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {tok}"},
-        method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+def publish(base, tok, edition, attempts=3):
+    """POST one edition to ingest; returns the api's json reply.
+
+    Retries transient connection drops (the vm egress proxy flakes);
+    safe because ingest is an idempotent upsert by date — a retry
+    after a landed-but-unacknowledged post just replaces itself.
+    """
+    last = None
+    for i in range(attempts):
+        req = urllib.request.Request(
+            f"{base}/editions",
+            data=json.dumps(edition).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {tok}"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError:
+            raise  # a real answer (401/400) — retrying won't change it
+        except OSError as e:  # connection drop / timeout
+            last = e
+            if i < attempts - 1:
+                time.sleep(2 * (i + 1))
+    raise last
 
 
 def main(argv=None):
